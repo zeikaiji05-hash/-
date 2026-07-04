@@ -4,6 +4,7 @@ const selectionBox = document.querySelector("#selectionBox");
 const dropHint = document.querySelector("#dropHint");
 const fileInput = document.querySelector("#fileInput");
 const importButton = document.querySelector("#importButton");
+const textButton = document.querySelector("#textButton");
 const arrangeButton = document.querySelector("#arrangeButton");
 const fitButton = document.querySelector("#fitButton");
 const clearButton = document.querySelector("#clearButton");
@@ -16,6 +17,7 @@ const state = {
   zoom: 1,
   nextId: 1,
   activeVideo: null,
+  history: [],
 };
 
 const dragThreshold = 5;
@@ -23,6 +25,7 @@ const minZoom = 0.12;
 const maxZoom = 5;
 const defaultWidth = 260;
 const arrangeGap = 28;
+const maxHistory = 80;
 
 let pointerMode = null;
 let dragSession = null;
@@ -63,6 +66,56 @@ function setCardPosition(item) {
   item.element.style.left = `${item.x}px`;
   item.element.style.top = `${item.y}px`;
   item.element.style.width = `${item.width}px`;
+}
+
+function snapshotItems(items = state.items) {
+  return items.map((item) => ({
+    id: item.id,
+    x: item.x,
+    y: item.y,
+    width: item.width,
+    text: item.kind === "text" ? item.textBody.textContent : null,
+  }));
+}
+
+function pushHistory(action) {
+  state.history.push(action);
+  if (state.history.length > maxHistory) {
+    state.history.shift();
+  }
+}
+
+function restoreSnapshots(snapshots) {
+  snapshots.forEach((snapshot) => {
+    const item = state.items.find((candidate) => candidate.id === snapshot.id);
+    if (!item) {
+      return;
+    }
+
+    item.x = snapshot.x;
+    item.y = snapshot.y;
+    item.width = snapshot.width;
+    if (item.kind === "text" && snapshot.text !== null) {
+      item.textBody.textContent = snapshot.text;
+    }
+    setCardPosition(item);
+  });
+}
+
+function undoLastAction() {
+  const action = state.history.pop();
+  if (!action) {
+    return;
+  }
+
+  if (action.type === "move" || action.type === "arrange" || action.type === "edit-text") {
+    restoreSnapshots(action.before);
+    return;
+  }
+
+  if (action.type === "delete") {
+    restoreDeletedItem(action.item, action.index);
+  }
 }
 
 function syncSelectionClasses() {
@@ -130,7 +183,6 @@ function togglePlayback(item) {
 
   pauseAllExcept(video);
   video.loop = true;
-  video.muted = true;
   video.play().then(() => {
     item.element.classList.add("is-playing");
     state.activeVideo = video;
@@ -139,7 +191,39 @@ function togglePlayback(item) {
   });
 }
 
+function setSoundButtonState(button, video) {
+  button.title = video.muted ? "开启声音" : "关闭声音";
+  button.setAttribute("aria-label", button.title);
+  button.innerHTML = video.muted ? mutedSpeakerIcon() : speakerIcon();
+}
+
+function mutedSpeakerIcon() {
+  return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z"></path><path d="m17 9 4 4m0-4-4 4"></path></svg>';
+}
+
+function speakerIcon() {
+  return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z"></path><path d="M16 8.5a5 5 0 0 1 0 7"></path><path d="M18.5 6a8.5 8.5 0 0 1 0 12"></path></svg>';
+}
+
+function setProgressValue(progress, video) {
+  if (!Number.isFinite(video.duration) || video.duration <= 0) {
+    progress.value = "0";
+    return;
+  }
+
+  progress.value = String(Math.round((video.currentTime / video.duration) * 1000));
+}
+
 function removeItem(item) {
+  const index = state.items.indexOf(item);
+  if (item.kind === "text") {
+    pushHistory({
+      type: "delete",
+      item: serializeTextItem(item),
+      index,
+    });
+  }
+
   if (item.kind === "video" && state.activeVideo === item.video) {
     state.activeVideo = null;
   }
@@ -148,12 +232,41 @@ function removeItem(item) {
     item.video.pause();
   }
 
-  URL.revokeObjectURL(item.objectUrl);
+  if (item.objectUrl) {
+    URL.revokeObjectURL(item.objectUrl);
+  }
   item.element.remove();
   state.items = state.items.filter((candidate) => candidate !== item);
   state.selectedIds.delete(item.id);
   updateEmptyState();
   syncSelectionClasses();
+}
+
+function serializeTextItem(item) {
+  return {
+    id: item.id,
+    kind: "text",
+    x: item.x,
+    y: item.y,
+    width: item.width,
+    text: item.textBody.textContent,
+  };
+}
+
+function restoreDeletedItem(serialized, index) {
+  if (serialized.kind !== "text") {
+    return;
+  }
+
+  createTextCard({
+    id: serialized.id,
+    x: serialized.x,
+    y: serialized.y,
+    width: serialized.width,
+    text: serialized.text,
+    index,
+    skipHistory: true,
+  });
 }
 
 function getFileKind(file) {
@@ -217,11 +330,34 @@ function createMediaCard(file, index) {
 
   const meta = document.createElement("div");
   meta.className = "video-meta";
+  meta.classList.toggle("has-controls", kind === "video");
 
   const name = document.createElement("div");
   name.className = "video-name";
   name.title = file.name;
   name.textContent = file.name;
+
+  const controls = document.createElement("div");
+  controls.className = "media-controls";
+
+  let soundButton = null;
+  let progress = null;
+
+  if (kind === "video") {
+    soundButton = document.createElement("button");
+    soundButton.className = "sound-button";
+    soundButton.type = "button";
+    setSoundButtonState(soundButton, media);
+
+    progress = document.createElement("input");
+    progress.className = "video-progress";
+    progress.type = "range";
+    progress.min = "0";
+    progress.max = "1000";
+    progress.step = "1";
+    progress.value = "0";
+    progress.setAttribute("aria-label", `播放进度 ${file.name}`);
+  }
 
   const deleteButton = document.createElement("button");
   deleteButton.className = "delete-button";
@@ -230,8 +366,16 @@ function createMediaCard(file, index) {
   deleteButton.setAttribute("aria-label", `删除 ${file.name}`);
   deleteButton.textContent = "x";
 
+  if (soundButton) {
+    controls.append(soundButton);
+  }
+  controls.append(deleteButton);
+
   wrap.append(media);
-  meta.append(name, deleteButton);
+  meta.append(name, controls);
+  if (progress) {
+    meta.append(progress);
+  }
   card.append(wrap, meta);
   contentLayer.append(card);
 
@@ -242,8 +386,13 @@ function createMediaCard(file, index) {
     media.addEventListener("loadedmetadata", () => {
       if (media.videoWidth > 0 && media.videoHeight > 0) {
         wrap.style.aspectRatio = `${media.videoWidth} / ${media.videoHeight}`;
-        item.height = item.width * (media.videoHeight / media.videoWidth) + 34;
+        item.height = item.width * (media.videoHeight / media.videoWidth) + meta.offsetHeight;
       }
+      setProgressValue(progress, media);
+    });
+
+    media.addEventListener("timeupdate", () => {
+      setProgressValue(progress, media);
     });
 
     media.addEventListener("pause", () => {
@@ -257,7 +406,7 @@ function createMediaCard(file, index) {
     media.addEventListener("load", () => {
       if (media.naturalWidth > 0 && media.naturalHeight > 0) {
         wrap.style.aspectRatio = `${media.naturalWidth} / ${media.naturalHeight}`;
-        item.height = item.width * (media.naturalHeight / media.naturalWidth) + 34;
+        item.height = item.width * (media.naturalHeight / media.naturalWidth) + meta.offsetHeight;
       }
     });
   }
@@ -270,6 +419,29 @@ function createMediaCard(file, index) {
     event.stopPropagation();
     removeItem(item);
   });
+
+  if (soundButton && progress) {
+    soundButton.addEventListener("pointerdown", (event) => {
+      event.stopPropagation();
+    });
+
+    soundButton.addEventListener("click", (event) => {
+      event.stopPropagation();
+      media.muted = !media.muted;
+      setSoundButtonState(soundButton, media);
+    });
+
+    progress.addEventListener("pointerdown", (event) => {
+      event.stopPropagation();
+    });
+
+    progress.addEventListener("input", (event) => {
+      event.stopPropagation();
+      if (Number.isFinite(media.duration) && media.duration > 0) {
+        media.currentTime = (Number(progress.value) / 1000) * media.duration;
+      }
+    });
+  }
 
   card.addEventListener("pointerdown", (event) => startCardDrag(event, item));
   setCardPosition(item);
@@ -284,6 +456,155 @@ function addFiles(files) {
   }
 
   mediaFiles.forEach((file, index) => createMediaCard(file, index));
+}
+
+function createTextCard(options = {}) {
+  const rect = viewport.getBoundingClientRect();
+  const start = screenToWorld(
+    rect.left + viewport.clientWidth / 2,
+    rect.top + viewport.clientHeight / 2,
+  );
+
+  const item = {
+    id: options.id ?? state.nextId++,
+    kind: "text",
+    x: options.x ?? start.x,
+    y: options.y ?? start.y,
+    width: options.width ?? defaultWidth,
+    height: 132,
+    element: null,
+    textBody: null,
+  };
+
+  state.nextId = Math.max(state.nextId, item.id + 1);
+
+  const card = document.createElement("article");
+  card.className = "video-card text-card";
+  card.dataset.id = String(item.id);
+
+  const body = document.createElement("div");
+  body.className = "text-body";
+  body.textContent = options.text ?? "双击编辑文字";
+
+  const meta = document.createElement("div");
+  meta.className = "video-meta";
+
+  const name = document.createElement("div");
+  name.className = "video-name";
+  name.textContent = "文字标注";
+
+  const controls = document.createElement("div");
+  controls.className = "media-controls";
+
+  const editButton = document.createElement("button");
+  editButton.className = "edit-button";
+  editButton.type = "button";
+  editButton.title = "编辑文字";
+  editButton.setAttribute("aria-label", "编辑文字");
+  editButton.textContent = "编";
+
+  const deleteButton = document.createElement("button");
+  deleteButton.className = "delete-button";
+  deleteButton.type = "button";
+  deleteButton.title = "删除";
+  deleteButton.setAttribute("aria-label", "删除文字标注");
+  deleteButton.textContent = "x";
+
+  controls.append(editButton, deleteButton);
+  meta.append(name, controls);
+  card.append(body, meta);
+
+  if (Number.isInteger(options.index) && options.index >= 0 && options.index < state.items.length) {
+    state.items.splice(options.index, 0, item);
+  } else {
+    state.items.push(item);
+  }
+  contentLayer.append(card);
+
+  item.element = card;
+  item.textBody = body;
+
+  editButton.addEventListener("pointerdown", (event) => {
+    event.stopPropagation();
+  });
+
+  editButton.addEventListener("click", (event) => {
+    event.stopPropagation();
+    startTextEditing(item);
+  });
+
+  body.addEventListener("pointerdown", (event) => {
+    if (body.isContentEditable) {
+      event.stopPropagation();
+    }
+  });
+
+  body.addEventListener("dblclick", (event) => {
+    event.stopPropagation();
+    startTextEditing(item);
+  });
+
+  body.addEventListener("blur", () => {
+    finishTextEditing(item);
+  });
+
+  body.addEventListener("keydown", (event) => {
+    if (event.code === "Escape") {
+      event.preventDefault();
+      body.blur();
+    }
+  });
+
+  deleteButton.addEventListener("pointerdown", (event) => {
+    event.stopPropagation();
+  });
+
+  deleteButton.addEventListener("click", (event) => {
+    event.stopPropagation();
+    removeItem(item);
+  });
+
+  card.addEventListener("pointerdown", (event) => startCardDrag(event, item));
+  setCardPosition(item);
+  updateEmptyState();
+
+  if (!options.skipHistory) {
+    selectOnly(item);
+    startTextEditing(item);
+  }
+}
+
+function startTextEditing(item) {
+  if (item.kind !== "text" || item.textBody.isContentEditable) {
+    return;
+  }
+
+  item.editSnapshot = snapshotItems([item]);
+  item.textBody.contentEditable = "true";
+  item.textBody.focus();
+  const selection = window.getSelection();
+  const range = document.createRange();
+  range.selectNodeContents(item.textBody);
+  range.collapse(false);
+  selection.removeAllRanges();
+  selection.addRange(range);
+}
+
+function finishTextEditing(item) {
+  if (item.kind !== "text" || !item.textBody.isContentEditable) {
+    return;
+  }
+
+  item.textBody.contentEditable = "false";
+  const before = item.editSnapshot;
+  delete item.editSnapshot;
+
+  if (before && before[0] && before[0].text !== item.textBody.textContent) {
+    pushHistory({
+      type: "edit-text",
+      before,
+    });
+  }
 }
 
 function selectedItems() {
@@ -310,6 +631,7 @@ function startCardDrag(event, item) {
     pointerId: event.pointerId,
     startClientX: event.clientX,
     startClientY: event.clientY,
+    before: snapshotItems(movingItems),
     items: movingItems.map((candidate) => ({
       item: candidate,
       startX: candidate.x,
@@ -429,6 +751,11 @@ function endPointer(event) {
 
     if (!dragSession.moved) {
       togglePlayback(dragSession.item);
+    } else {
+      pushHistory({
+        type: "move",
+        before: dragSession.before,
+      });
     }
   }
 
@@ -511,11 +838,55 @@ function fitToView() {
   applyViewTransform();
 }
 
+function activeOrSelectedVideoItem() {
+  const active = state.items.find((item) => item.kind === "video" && item.video === state.activeVideo);
+  if (active) {
+    return active;
+  }
+
+  const selected = state.items.find((item) => item.kind === "video" && state.selectedIds.has(item.id));
+  if (selected) {
+    return selected;
+  }
+
+  return state.items.find((item) => item.kind === "video") || null;
+}
+
+function fitVideoToPlayerView() {
+  const item = activeOrSelectedVideoItem();
+  if (!item) {
+    fitToView();
+    return;
+  }
+
+  const mediaRatio = item.video.videoWidth > 0 && item.video.videoHeight > 0
+    ? item.video.videoHeight / item.video.videoWidth
+    : 9 / 16;
+  const mediaHeight = item.width * mediaRatio;
+  const paddingX = 28;
+  const paddingTop = 24;
+  const nextZoom = clamp(
+    Math.min(
+      (viewport.clientWidth - paddingX * 2) / item.width,
+      (viewport.clientHeight - paddingTop * 2) / mediaHeight,
+    ),
+    minZoom,
+    maxZoom,
+  );
+
+  state.zoom = nextZoom;
+  state.panX = (viewport.clientWidth - item.width * nextZoom) / 2 - item.x * nextZoom;
+  state.panY = paddingTop - item.y * nextZoom;
+  selectOnly(item);
+  applyViewTransform();
+}
+
 function arrangeItems() {
   if (state.items.length === 0) {
     return;
   }
 
+  const before = snapshotItems();
   const targetWidth = defaultWidth;
   const maxColumns = Math.max(1, Math.floor((viewport.clientWidth - 96) / (targetWidth + arrangeGap)));
   const columns = Math.max(1, Math.min(maxColumns, Math.ceil(Math.sqrt(state.items.length))));
@@ -566,12 +937,18 @@ function arrangeItems() {
 
   clearSelection();
   fitToView();
+  pushHistory({
+    type: "arrange",
+    before,
+  });
 }
 
 function clearCanvas() {
   pauseAllExcept();
   state.items.forEach((item) => {
-    URL.revokeObjectURL(item.objectUrl);
+    if (item.objectUrl) {
+      URL.revokeObjectURL(item.objectUrl);
+    }
     item.element.remove();
   });
   state.items = [];
@@ -589,6 +966,10 @@ fileInput.addEventListener("change", () => {
   addFiles(fileInput.files);
 });
 
+textButton.addEventListener("click", () => {
+  createTextCard();
+});
+
 arrangeButton.addEventListener("click", arrangeItems);
 fitButton.addEventListener("click", fitToView);
 clearButton.addEventListener("click", clearCanvas);
@@ -601,9 +982,25 @@ window.addEventListener("pointercancel", endPointer);
 viewport.addEventListener("wheel", handleWheel, { passive: false });
 
 window.addEventListener("keydown", (event) => {
+  const isEditingText = event.target.closest?.(".text-body[contenteditable='true']");
+
+  if ((event.ctrlKey || event.metaKey) && event.code === "KeyZ") {
+    if (isEditingText) {
+      return;
+    }
+
+    event.preventDefault();
+    undoLastAction();
+    return;
+  }
+
+  if (isEditingText) {
+    return;
+  }
+
   if (event.code === "Space" && !event.repeat) {
     event.preventDefault();
-    fitToView();
+    fitVideoToPlayerView();
   }
 
   if (event.code === "KeyA" && !event.repeat) {
@@ -634,7 +1031,11 @@ window.addEventListener("drop", (event) => {
 });
 
 window.addEventListener("beforeunload", () => {
-  state.items.forEach((item) => URL.revokeObjectURL(item.objectUrl));
+  state.items.forEach((item) => {
+    if (item.objectUrl) {
+      URL.revokeObjectURL(item.objectUrl);
+    }
+  });
 });
 
 applyViewTransform();
