@@ -6,6 +6,7 @@ const fileInput = document.querySelector("#fileInput");
 const importButton = document.querySelector("#importButton");
 const textButton = document.querySelector("#textButton");
 const arrangeButton = document.querySelector("#arrangeButton");
+const toggleMetaButton = document.querySelector("#toggleMetaButton");
 const fitButton = document.querySelector("#fitButton");
 const clearButton = document.querySelector("#clearButton");
 
@@ -18,6 +19,8 @@ const state = {
   nextId: 1,
   activeVideo: null,
   history: [],
+  clipboard: [],
+  metaHidden: false,
 };
 
 const dragThreshold = 5;
@@ -26,6 +29,9 @@ const maxZoom = 5;
 const defaultWidth = 260;
 const arrangeGap = 28;
 const maxHistory = 80;
+const defaultTextFontSize = 15;
+const minTextFontSize = 9;
+const maxTextFontSize = 160;
 
 let pointerMode = null;
 let dragSession = null;
@@ -40,6 +46,11 @@ function applyViewTransform() {
 
 function updateEmptyState() {
   dropHint.classList.toggle("is-hidden", state.items.length > 0);
+}
+
+function updateMetaVisibility() {
+  document.body.classList.toggle("meta-hidden", state.metaHidden);
+  toggleMetaButton.textContent = state.metaHidden ? "显示信息" : "隐藏信息";
 }
 
 function viewportPoint(clientX, clientY) {
@@ -66,6 +77,9 @@ function setCardPosition(item) {
   item.element.style.left = `${item.x}px`;
   item.element.style.top = `${item.y}px`;
   item.element.style.width = `${item.width}px`;
+  if (item.kind === "text" && item.height) {
+    item.element.style.height = `${item.height}px`;
+  }
 }
 
 function snapshotItems(items = state.items) {
@@ -74,6 +88,8 @@ function snapshotItems(items = state.items) {
     x: item.x,
     y: item.y,
     width: item.width,
+    height: item.kind === "text" ? item.height : null,
+    fontSize: item.kind === "text" ? item.fontSize : null,
     text: item.kind === "text" ? item.textBody.textContent : null,
   }));
 }
@@ -95,11 +111,52 @@ function restoreSnapshots(snapshots) {
     item.x = snapshot.x;
     item.y = snapshot.y;
     item.width = snapshot.width;
+    if (item.kind === "text" && snapshot.height !== null) {
+      item.height = snapshot.height;
+    }
+    if (item.kind === "text" && snapshot.fontSize !== null) {
+      item.fontSize = snapshot.fontSize;
+      item.textBody.style.fontSize = `${item.fontSize}px`;
+    }
     if (item.kind === "text" && snapshot.text !== null) {
       item.textBody.textContent = snapshot.text;
     }
     setCardPosition(item);
+    if (item.kind === "text") {
+      fitTextToBox(item);
+    }
   });
+}
+
+function fitTextToBox(item) {
+  if (item.kind !== "text" || item.textBody.isContentEditable) {
+    return;
+  }
+
+  const box = item.textBody;
+  const availableWidth = Math.max(20, box.clientWidth);
+  const availableHeight = Math.max(20, box.clientHeight);
+  let low = minTextFontSize;
+  let high = maxTextFontSize;
+  let best = low;
+
+  box.style.fontSize = `${low}px`;
+
+  for (let i = 0; i < 12; i += 1) {
+    const mid = (low + high) / 2;
+    box.style.fontSize = `${mid}px`;
+    const fits = box.scrollWidth <= availableWidth + 1 && box.scrollHeight <= availableHeight + 1;
+
+    if (fits) {
+      best = mid;
+      low = mid;
+    } else {
+      high = mid;
+    }
+  }
+
+  item.fontSize = best;
+  box.style.fontSize = `${best}px`;
 }
 
 function undoLastAction() {
@@ -249,6 +306,8 @@ function serializeTextItem(item) {
     x: item.x,
     y: item.y,
     width: item.width,
+    height: item.height,
+    fontSize: item.fontSize,
     text: item.textBody.textContent,
   };
 }
@@ -263,6 +322,8 @@ function restoreDeletedItem(serialized, index) {
     x: serialized.x,
     y: serialized.y,
     width: serialized.width,
+    height: serialized.height,
+    fontSize: serialized.fontSize,
     text: serialized.text,
     index,
     skipHistory: true,
@@ -281,7 +342,7 @@ function getFileKind(file) {
   return null;
 }
 
-function createMediaCard(file, index) {
+function createMediaCard(file, index, options = {}) {
   const kind = getFileKind(file);
   if (!kind) {
     return;
@@ -299,9 +360,9 @@ function createMediaCard(file, index) {
     kind,
     file,
     objectUrl,
-    x: start.x + index * 34,
-    y: start.y + index * 34,
-    width: defaultWidth,
+    x: options.x ?? start.x + index * 34,
+    y: options.y ?? start.y + index * 34,
+    width: options.width ?? defaultWidth,
     height: defaultWidth * 0.62 + 34,
     element: null,
     video: null,
@@ -445,7 +506,9 @@ function createMediaCard(file, index) {
 
   card.addEventListener("pointerdown", (event) => startCardDrag(event, item));
   setCardPosition(item);
+  requestAnimationFrame(() => fitTextToBox(item));
   updateEmptyState();
+  return item;
 }
 
 function addFiles(files) {
@@ -471,7 +534,8 @@ function createTextCard(options = {}) {
     x: options.x ?? start.x,
     y: options.y ?? start.y,
     width: options.width ?? defaultWidth,
-    height: 132,
+    height: options.height ?? 132,
+    fontSize: options.fontSize ?? defaultTextFontSize,
     element: null,
     textBody: null,
   };
@@ -485,6 +549,11 @@ function createTextCard(options = {}) {
   const body = document.createElement("div");
   body.className = "text-body";
   body.textContent = options.text ?? "双击编辑文字";
+  body.style.fontSize = `${item.fontSize}px`;
+
+  const resizeHandle = document.createElement("div");
+  resizeHandle.className = "text-resize-handle";
+  resizeHandle.title = "拖动调整文字框大小";
 
   const meta = document.createElement("div");
   meta.className = "video-meta";
@@ -512,7 +581,7 @@ function createTextCard(options = {}) {
 
   controls.append(editButton, deleteButton);
   meta.append(name, controls);
-  card.append(body, meta);
+  card.append(body, resizeHandle, meta);
 
   if (Number.isInteger(options.index) && options.index >= 0 && options.index < state.items.length) {
     state.items.splice(options.index, 0, item);
@@ -564,6 +633,7 @@ function createTextCard(options = {}) {
     removeItem(item);
   });
 
+  resizeHandle.addEventListener("pointerdown", (event) => startTextResize(event, item));
   card.addEventListener("pointerdown", (event) => startCardDrag(event, item));
   setCardPosition(item);
   updateEmptyState();
@@ -572,6 +642,7 @@ function createTextCard(options = {}) {
     selectOnly(item);
     startTextEditing(item);
   }
+  return item;
 }
 
 function startTextEditing(item) {
@@ -598,6 +669,7 @@ function finishTextEditing(item) {
   item.textBody.contentEditable = "false";
   const before = item.editSnapshot;
   delete item.editSnapshot;
+  fitTextToBox(item);
 
   if (before && before[0] && before[0].text !== item.textBody.textContent) {
     pushHistory({
@@ -609,6 +681,65 @@ function finishTextEditing(item) {
 
 function selectedItems() {
   return state.items.filter((item) => state.selectedIds.has(item.id));
+}
+
+function copySelection() {
+  state.clipboard = selectedItems().map((item) => ({
+    kind: item.kind,
+    file: item.file ?? null,
+    text: item.kind === "text" ? item.textBody.textContent : null,
+    width: item.width,
+    height: item.height,
+    fontSize: item.kind === "text" ? item.fontSize : null,
+  }));
+}
+
+function pasteClipboard() {
+  if (state.clipboard.length === 0) {
+    return;
+  }
+
+  const rect = viewport.getBoundingClientRect();
+  const start = screenToWorld(
+    rect.left + viewport.clientWidth / 2,
+    rect.top + viewport.clientHeight / 2,
+  );
+  const created = [];
+
+  state.clipboard.forEach((entry, index) => {
+    const x = start.x + index * 28;
+    const y = start.y + index * 28;
+
+    if (entry.kind === "text") {
+      const item = createTextCard({
+        x,
+        y,
+        width: entry.width,
+        height: entry.height,
+        fontSize: entry.fontSize,
+        text: entry.text,
+        skipHistory: true,
+      });
+      created.push(item);
+      return;
+    }
+
+    if (entry.file) {
+      const item = createMediaCard(entry.file, index, {
+        x,
+        y,
+        width: entry.width,
+      });
+      if (item) {
+        created.push(item);
+      }
+    }
+  });
+
+  if (created.length > 0) {
+    state.selectedIds = new Set(created.map((item) => item.id));
+    syncSelectionClasses();
+  }
 }
 
 function startCardDrag(event, item) {
@@ -641,6 +772,29 @@ function startCardDrag(event, item) {
   };
 
   movingItems.forEach((candidate) => candidate.element.classList.add("is-dragging"));
+  item.element.setPointerCapture(event.pointerId);
+}
+
+function startTextResize(event, item) {
+  if (event.button !== 0) {
+    return;
+  }
+
+  event.preventDefault();
+  event.stopPropagation();
+  selectOnly(item);
+  pointerMode = "resize-text";
+  dragSession = {
+    item,
+    pointerId: event.pointerId,
+    startClientX: event.clientX,
+    startClientY: event.clientY,
+    startWidth: item.width,
+    startHeight: item.height || getItemHeight(item),
+    before: snapshotItems([item]),
+    moved: false,
+  };
+  item.element.classList.add("is-dragging");
   item.element.setPointerCapture(event.pointerId);
 }
 
@@ -731,6 +885,18 @@ function handlePointerMove(event) {
     return;
   }
 
+  if (pointerMode === "resize-text") {
+    if (Math.hypot(dx, dy) > dragThreshold) {
+      dragSession.moved = true;
+    }
+
+    dragSession.item.width = Math.max(140, dragSession.startWidth + dx / state.zoom);
+    dragSession.item.height = Math.max(88, dragSession.startHeight + dy / state.zoom);
+    setCardPosition(dragSession.item);
+    fitTextToBox(dragSession.item);
+    return;
+  }
+
   if (pointerMode === "select") {
     if (Math.hypot(dx, dy) > dragThreshold) {
       dragSession.moved = true;
@@ -761,6 +927,17 @@ function endPointer(event) {
 
   if (pointerMode === "pan") {
     viewport.classList.remove("is-panning");
+  }
+
+  if (pointerMode === "resize-text") {
+    dragSession.item.element.classList.remove("is-dragging");
+
+    if (dragSession.moved) {
+      pushHistory({
+        type: "move",
+        before: dragSession.before,
+      });
+    }
   }
 
   if (pointerMode === "select") {
@@ -818,7 +995,15 @@ function fitToView() {
     return;
   }
 
-  const bounds = itemBounds();
+  fitToItems(state.items);
+}
+
+function fitToItems(items) {
+  if (items.length === 0) {
+    return;
+  }
+
+  const bounds = itemBounds(items);
   const padding = 72;
   const width = Math.max(bounds.maxX - bounds.minX, 1);
   const height = Math.max(bounds.maxY - bounds.minY, 1);
@@ -886,10 +1071,11 @@ function arrangeItems() {
     return;
   }
 
-  const before = snapshotItems();
+  const targets = selectedItems().length > 0 ? selectedItems() : state.items;
+  const before = snapshotItems(targets);
   const targetWidth = defaultWidth;
   const maxColumns = Math.max(1, Math.floor((viewport.clientWidth - 96) / (targetWidth + arrangeGap)));
-  const columns = Math.max(1, Math.min(maxColumns, Math.ceil(Math.sqrt(state.items.length))));
+  const columns = Math.max(1, Math.min(maxColumns, Math.ceil(Math.sqrt(targets.length))));
   const rect = viewport.getBoundingClientRect();
   const center = screenToWorld(
     rect.left + viewport.clientWidth / 2,
@@ -897,10 +1083,12 @@ function arrangeItems() {
   );
   const rows = [];
 
-  state.items.forEach((item, index) => {
+  targets.forEach((item, index) => {
     const column = index % columns;
     const row = Math.floor(index / columns);
-    item.width = targetWidth;
+    if (item.kind !== "text") {
+      item.width = targetWidth;
+    }
     setCardPosition(item);
 
     if (!rows[row]) {
@@ -926,7 +1114,7 @@ function arrangeItems() {
   const originX = center.x - totalWidth / 2;
   const originY = center.y - totalHeight / 2;
 
-  state.items.forEach((item) => {
+  targets.forEach((item) => {
     const row = rows[item.arrangeRow];
     item.x = originX + item.arrangeColumn * (targetWidth + arrangeGap);
     item.y = originY + row.y;
@@ -935,8 +1123,7 @@ function arrangeItems() {
     setCardPosition(item);
   });
 
-  clearSelection();
-  fitToView();
+  fitToItems(targets);
   pushHistory({
     type: "arrange",
     before,
@@ -971,6 +1158,10 @@ textButton.addEventListener("click", () => {
 });
 
 arrangeButton.addEventListener("click", arrangeItems);
+toggleMetaButton.addEventListener("click", () => {
+  state.metaHidden = !state.metaHidden;
+  updateMetaVisibility();
+});
 fitButton.addEventListener("click", fitToView);
 clearButton.addEventListener("click", clearCanvas);
 
@@ -991,6 +1182,26 @@ window.addEventListener("keydown", (event) => {
 
     event.preventDefault();
     undoLastAction();
+    return;
+  }
+
+  if ((event.ctrlKey || event.metaKey) && event.code === "KeyC") {
+    if (isEditingText) {
+      return;
+    }
+
+    event.preventDefault();
+    copySelection();
+    return;
+  }
+
+  if ((event.ctrlKey || event.metaKey) && event.code === "KeyV") {
+    if (isEditingText) {
+      return;
+    }
+
+    event.preventDefault();
+    pasteClipboard();
     return;
   }
 
@@ -1040,3 +1251,4 @@ window.addEventListener("beforeunload", () => {
 
 applyViewTransform();
 updateEmptyState();
+updateMetaVisibility();
